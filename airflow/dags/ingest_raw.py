@@ -1,54 +1,73 @@
-"""DAG ЛР № 2: дождаться HTTP-источника и загрузить его в raw."""
-
-from urllib.parse import urlsplit
-
+from datetime import datetime, timedelta
+import os
+import duckdb
 from airflow import DAG
+from airflow.sensors.filesystem import FileSensor
 from airflow.operators.python import PythonOperator
-from airflow.providers.http.sensors.http import HttpSensor
-from airflow.utils.dates import days_ago
+from airflow.providers.amazon.aws.hooks.s3 import S3Hook
 
-from ingestion.load_raw import load_to_raw
+LOCAL_FILE_PATH = "/opt/airflow/data/source/listings.csv"
+S3_BUCKET = "raw"
+DATASET_SLUG = "listings"
 
-# Публичные параметры конкретного учебного источника.
-# Host URL должен совпадать с AIRFLOW_CONN_SOURCE_HTTP_CONN в .env.
-SOURCE_URL = "https://d37ci6vzurychx.cloudfront.net/trip-data/green_tripdata_2025-01.parquet"
-SOURCE_FILENAME = "green_tripdata_2025-01.parquet"
-DATASET_SLUG = "green_tripdata"
-HTTP_CONN_ID = "source_http_conn"
-S3_CONN_ID = "s3_conn"
+default_args = {
+    "owner": "student",
+    "retries": 1,
+    "retry_delay": timedelta(minutes=5),
+}
 
-parsed_url = urlsplit(SOURCE_URL)
-endpoint = parsed_url.path or "/"
-if parsed_url.query:
-    endpoint = f"{endpoint}?{parsed_url.query}"
+
+def upload_to_s3(ds, **kwargs):
+    key = f"{DATASET_SLUG}/ingested_on={ds}/listings.csv"
+    if not os.path.exists(LOCAL_FILE_PATH):
+        raise FileNotFoundError(f"Файл не найден: {LOCAL_FILE_PATH}")
+
+    hook = S3Hook(aws_conn_id="s3_conn")
+    if hook.check_for_key(key=key, bucket_name=S3_BUCKET):
+        print(f"Объект уже существует: s3://{S3_BUCKET}/{key}")
+        return
+    hook.load_file(filename=LOCAL_FILE_PATH, key=key, bucket_name=S3_BUCKET, replace=False)
+    print(f"Загружено: s3://{S3_BUCKET}/{key}")
+
+
+def verify_duckdb(ds, **kwargs):
+    key = f"{DATASET_SLUG}/ingested_on={ds}/listings.csv"
+    s3_path = f"s3://{S3_BUCKET}/{key}"
+    con = duckdb.connect()
+    con.execute("INSTALL httpfs; LOAD httpfs;")
+    con.execute("SET s3_endpoint='seaweedfs:8333';")
+    con.execute("SET s3_access_key_id='s3admin';")
+    con.execute("SET s3_secret_access_key='s3admin123';")
+    con.execute("SET s3_use_ssl=false;")
+    con.execute("SET s3_url_style='path';")
+    df = con.execute(f"SELECT * FROM read_csv_auto('{s3_path}') LIMIT 5").df()
+    print(df)
+
 
 with DAG(
     dag_id="ingest_raw",
-    description="Проверяет HTTP-источник и записывает сырые данные в raw-слой s3.",
-    start_date=days_ago(2),
-    schedule="@daily",
+    default_args=default_args,
+    start_date=datetime(2026, 10, 1),
+    end_date=datetime(2026, 10, 2),
+    schedule_interval="@daily",
     catchup=True,
-    tags=["raw"],
-    max_active_runs=1,
+    tags=["lab2", "airbnb"],
 ) as dag:
-    wait_for_primary_source = HttpSensor(
-        task_id="wait_for_primary_source",
-        http_conn_id=HTTP_CONN_ID,
-        endpoint=endpoint,
-        method="HEAD",
-        poke_interval=60,
-        timeout=600,
+    wait_for_file = FileSensor(
+        task_id="wait_for_file",
+        filepath=LOCAL_FILE_PATH,
+        poke_interval=10,
+        timeout=60,
     )
 
-    load_to_raw_task = PythonOperator(
-        task_id="load_to_raw",
-        python_callable=load_to_raw,
-        op_kwargs={
-            "source_url": SOURCE_URL,
-            "source_filename": SOURCE_FILENAME,
-            "dataset_slug": DATASET_SLUG,
-            "s3_conn_id": S3_CONN_ID,
-        },
+    upload_task = PythonOperator(
+        task_id="upload_to_s3",
+        python_callable=upload_to_s3,
     )
 
-    wait_for_primary_source >> load_to_raw_task
+    verify_task = PythonOperator(
+        task_id="verify_duckdb",
+        python_callable=verify_duckdb,
+    )
+
+    wait_for_file >> upload_task >> verify_task
