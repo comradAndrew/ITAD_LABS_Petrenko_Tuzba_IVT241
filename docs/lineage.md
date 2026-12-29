@@ -75,7 +75,7 @@ flowchart TD
     I --> K["Временная таблица<br/>metrics_by_neighbourhood"]
     I --> L["Временная таблица<br/>metrics_by_neighbourhood_roomtype"]
     I --> M["Временная таблица<br/>metrics_price_distribution<br/>33 375 наблюдений"]
-```mermaid
+```
 
     2.2. Описание переходов между слоями
 Источник → RAW
