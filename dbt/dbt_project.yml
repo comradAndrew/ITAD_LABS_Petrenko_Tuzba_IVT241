@@ -25,3 +25,6 @@ models:
       +tags: ["mart"]
       +materialized: external
       +format: parquet
+      
+vars:
+  source_ingested_on: "2026-10-01"
